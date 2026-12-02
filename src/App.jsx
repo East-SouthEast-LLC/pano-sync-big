@@ -352,9 +352,11 @@ function App() {
 
       setStage(STAGES.UPLOADING);
       setUploadProgress({ done: 0, total: filesToUpload.length });
+      const { data: { session: imgSession } } = await supabase.auth.getSession();
       const urlMap = await uploadFilesToR2(
         filesToUpload, folder,
-        (_, status) => { if (status === 'done') setUploadProgress(p => ({ ...p, done: p.done + 1 })); }
+        (_, status) => { if (status === 'done') setUploadProgress(p => ({ ...p, done: p.done + 1 })); },
+        imgSession?.access_token
       );
       if (cancelledRef.current) return;
 
