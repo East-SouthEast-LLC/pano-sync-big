@@ -1,7 +1,6 @@
 // src/lib/r2Upload.js
-// Images: the Worker signs a short-lived upload URL (GET /presign/:key, login required),
-// the browser PUTs the file to it, then reports the size (POST /uploaded) for storage billing.
-// GeoJSON goes through the Worker (PUT /put/:key).
+// Images and GeoJSON both go through the Worker (PUT /put/:key, login required),
+// which writes to R2 with its bucket binding and counts images toward storage billing.
 // No R2 keys live in the browser any more.
 
 const PUBLIC_URL      = import.meta.env.VITE_R2_PUBLIC_URL;
@@ -9,7 +8,6 @@ const WORKER_ENDPOINT = 'https://pano-upload-worker.ese-llc.workers.dev';
 
 const UPLOAD_CONCURRENCY = 4;   // images in flight at once
 const MAX_ATTEMPTS       = 4;   // 1 try + 3 retries
-const REPORT_STORAGE     = true; // POST /uploaded so the storage high-water mark counts images
 
 const encoder = new TextEncoder();
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
@@ -41,31 +39,19 @@ const httpError = async (what, response) => {
 };
 
 /**
- * Upload one image: presign via Worker, PUT to R2, report size.
+ * Upload one image through the Worker (PUT /put/:key). The Worker writes it with its
+ * R2 binding (no keys anywhere) and counts it toward storage billing.
  */
 const uploadImage = async (objectKey, file, contentType, authToken) => {
   if (!authToken) throw new Error('Not logged in — log in again and retry the upload.');
-
   await withRetry(objectKey, async () => {
-    // Fresh presigned URL each attempt (they expire after 15 min).
-    const pres = await fetch(
-      `${WORKER_ENDPOINT}/presign/${objectKey}?contentType=${encodeURIComponent(contentType)}`,
-      { headers: { Authorization: `Bearer ${authToken}` } }
-    );
-    if (!pres.ok) throw await httpError(`Presign failed for ${objectKey}`, pres);
-    const { url } = await pres.json();
-
-    const put = await fetch(url, { method: 'PUT', headers: { 'Content-Type': contentType }, body: file });
-    if (!put.ok) throw await httpError(`Upload failed for ${objectKey}`, put);
+    const response = await fetch(`${WORKER_ENDPOINT}/put/${objectKey}`, {
+      method: 'PUT',
+      headers: { 'Content-Type': contentType, Authorization: `Bearer ${authToken}` },
+      body: file,
+    });
+    if (!response.ok) throw await httpError(`Upload failed for ${objectKey}`, response);
   });
-
-  if (REPORT_STORAGE) {
-    fetch(`${WORKER_ENDPOINT}/uploaded`, {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${authToken}` },
-      body: JSON.stringify({ key: objectKey, byteLength: file.size }),
-    }).catch((err) => console.warn('[upload] storage report failed:', err));
-  }
 };
 
 /**
@@ -108,7 +94,7 @@ export const fetchIndexFromR2 = async () => {
 // ── Upload: images ────────────────────────────────────────────────────────────
 
 /**
- * Upload a single image file (presigned via the Worker).
+ * Upload a single image file through the Worker.
  */
 export const uploadFileToR2 = async (file, folder, onProgress, authToken) => {
   const objectKey = `${folder}/${file.name}`;
