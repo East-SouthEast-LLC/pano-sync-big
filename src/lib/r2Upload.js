@@ -1,131 +1,85 @@
 // src/lib/r2Upload.js
-// Images upload directly to S3 endpoint (signed). GeoJSON goes through Worker.
-// Worker routes: PUT /put/:key (auth required), GET /get/:key (public), etc.
+// Images: the Worker signs a short-lived upload URL (GET /presign/:key, login required),
+// the browser PUTs the file to it, then reports the size (POST /uploaded) for storage billing.
+// GeoJSON goes through the Worker (PUT /put/:key).
+// No R2 keys live in the browser any more.
 
-const ACCOUNT_ID       = import.meta.env.VITE_R2_ACCOUNT_ID;
-const BUCKET_NAME      = import.meta.env.VITE_R2_BUCKET_NAME;
-const ACCESS_KEY_ID    = import.meta.env.VITE_R2_ACCESS_KEY_ID;
-const SECRET_ACCESS_KEY = import.meta.env.VITE_R2_SECRET_ACCESS_KEY;
-const PUBLIC_URL       = import.meta.env.VITE_R2_PUBLIC_URL;
-
-const S3_ENDPOINT     = `https://${ACCOUNT_ID}.r2.cloudflarestorage.com`;
+const PUBLIC_URL      = import.meta.env.VITE_R2_PUBLIC_URL;
 const WORKER_ENDPOINT = 'https://pano-upload-worker.ese-llc.workers.dev';
-const REGION          = 'auto';
 
-// ── AWS Signature V4 helpers ──────────────────────────────────────────────────
+const UPLOAD_CONCURRENCY = 4;   // images in flight at once
+const MAX_ATTEMPTS       = 4;   // 1 try + 3 retries
+const REPORT_STORAGE     = true; // POST /uploaded so the storage high-water mark counts images
 
 const encoder = new TextEncoder();
+const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 
-const toHex = (buffer) =>
-  Array.from(new Uint8Array(buffer))
-    .map((b) => b.toString(16).padStart(2, '0'))
-    .join('');
-
-const sha256 = async (data) => {
-  const buf = typeof data === 'string' ? encoder.encode(data) : data;
-  return toHex(await crypto.subtle.digest('SHA-256', buf));
+// Retries network errors, 429 and 5xx with backoff (1 s, 2 s, 4 s + jitter).
+const withRetry = async (label, fn) => {
+  let lastErr;
+  for (let attempt = 1; attempt <= MAX_ATTEMPTS; attempt++) {
+    try {
+      return await fn();
+    } catch (err) {
+      lastErr = err;
+      const status = err.status || 0;
+      const retryable = status === 0 || status === 429 || status >= 500;
+      if (!retryable || attempt === MAX_ATTEMPTS) break;
+      const wait = 1000 * 2 ** (attempt - 1) + Math.random() * 500;
+      console.warn(`[upload] ${label}: attempt ${attempt} failed (${status || err.message}), retrying in ${Math.round(wait)} ms`);
+      await sleep(wait);
+    }
+  }
+  throw lastErr;
 };
 
-const hmac = async (key, data) => {
-  const cryptoKey = await crypto.subtle.importKey(
-    'raw',
-    typeof key === 'string' ? encoder.encode(key) : key,
-    { name: 'HMAC', hash: 'SHA-256' },
-    false,
-    ['sign']
-  );
-  return crypto.subtle.sign('HMAC', cryptoKey, encoder.encode(data));
+const httpError = async (what, response) => {
+  const text = await response.text().catch(() => '');
+  const err = new Error(`${what}: ${response.status} ${text}`);
+  err.status = response.status;
+  return err;
 };
-
-const getSigningKey = async (dateStamp) => {
-  const kDate    = await hmac(`AWS4${SECRET_ACCESS_KEY}`, dateStamp);
-  const kRegion  = await hmac(kDate, REGION);
-  const kService = await hmac(kRegion, 's3');
-  return hmac(kService, 'aws4_request');
-};
-
-const buildAuthHeader = async (method, objectKey, contentType, bodyHash, amzDate, dateStamp) => {
-  const host           = `${ACCOUNT_ID}.r2.cloudflarestorage.com`;
-  const canonicalUri   = `/${BUCKET_NAME}/${objectKey}`;
-  const canonicalHeaders =
-    `content-type:${contentType}\n` +
-    `host:${host}\n` +
-    `x-amz-content-sha256:${bodyHash}\n` +
-    `x-amz-date:${amzDate}\n`;
-  const signedHeaders  = 'content-type;host;x-amz-content-sha256;x-amz-date';
-
-  const canonicalRequest = [
-    method, canonicalUri, '',
-    canonicalHeaders, signedHeaders, bodyHash,
-  ].join('\n');
-
-  const credentialScope = `${dateStamp}/${REGION}/s3/aws4_request`;
-  const stringToSign = [
-    'AWS4-HMAC-SHA256', amzDate, credentialScope,
-    await sha256(canonicalRequest),
-  ].join('\n');
-
-  const signingKey  = await getSigningKey(dateStamp);
-  const signature   = toHex(await hmac(signingKey, stringToSign));
-
-  return `AWS4-HMAC-SHA256 Credential=${ACCESS_KEY_ID}/${credentialScope}, SignedHeaders=${signedHeaders}, Signature=${signature}`;
-};
-
-// ── Internal upload primitives ────────────────────────────────────────────────
 
 /**
- * Upload images directly to R2 via S3-compatible API with AWS Signature V4.
- * Used for all image files — bypasses the Worker for speed.
+ * Upload one image: presign via Worker, PUT to R2, report size.
  */
-const uploadImageToS3 = async (objectKey, body, contentType) => {
-  const now       = new Date();
-  const amzDate   = now.toISOString().replace(/[:\-]|\.\d{3}/g, '').slice(0, 15) + 'Z';
-  const dateStamp = amzDate.slice(0, 8);
+const uploadImage = async (objectKey, file, contentType, authToken) => {
+  if (!authToken) throw new Error('Not logged in — log in again and retry the upload.');
 
-  const bodyArray  = body instanceof Blob ? await body.arrayBuffer() : encoder.encode(body);
-  const bodyHash   = await sha256(bodyArray);
-  const authHeader = await buildAuthHeader('PUT', objectKey, contentType, bodyHash, amzDate, dateStamp);
+  await withRetry(objectKey, async () => {
+    // Fresh presigned URL each attempt (they expire after 15 min).
+    const pres = await fetch(
+      `${WORKER_ENDPOINT}/presign/${objectKey}?contentType=${encodeURIComponent(contentType)}`,
+      { headers: { Authorization: `Bearer ${authToken}` } }
+    );
+    if (!pres.ok) throw await httpError(`Presign failed for ${objectKey}`, pres);
+    const { url } = await pres.json();
 
-  const url = `${S3_ENDPOINT}/${BUCKET_NAME}/${objectKey}`;
-
-  const response = await fetch(url, {
-    method: 'PUT',
-    headers: {
-      'Content-Type':          contentType,
-      'x-amz-date':            amzDate,
-      'x-amz-content-sha256':  bodyHash,
-      'Authorization':         authHeader,
-    },
-    body: bodyArray,
+    const put = await fetch(url, { method: 'PUT', headers: { 'Content-Type': contentType }, body: file });
+    if (!put.ok) throw await httpError(`Upload failed for ${objectKey}`, put);
   });
 
-  if (!response.ok) {
-    const errorText = await response.text();
-    throw new Error(`S3 upload failed for ${objectKey}: ${response.status} ${errorText}`);
+  if (REPORT_STORAGE) {
+    fetch(`${WORKER_ENDPOINT}/uploaded`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${authToken}` },
+      body: JSON.stringify({ key: objectKey, byteLength: file.size }),
+    }).catch((err) => console.warn('[upload] storage report failed:', err));
   }
 };
 
 /**
  * Upload small files (GeoJSON) through the Worker at PUT /put/:key.
- * Passes a Supabase JWT when available — required once auth is enforced.
  */
 const uploadViaWorker = async (objectKey, body, contentType, authToken) => {
   const bodyArray = body instanceof Blob ? await body.arrayBuffer() : encoder.encode(body);
-  const url       = `${WORKER_ENDPOINT}/put/${objectKey}`;   // ← /put/ prefix required
-
   const headers = { 'Content-Type': contentType };
   if (authToken) headers['Authorization'] = `Bearer ${authToken}`;
 
-  const response = await fetch(url, {
-    method: 'PUT',
-    headers,
-    body: bodyArray,
+  await withRetry(objectKey, async () => {
+    const response = await fetch(`${WORKER_ENDPOINT}/put/${objectKey}`, { method: 'PUT', headers, body: bodyArray });
+    if (!response.ok) throw await httpError(`Worker upload failed for ${objectKey}`, response);
   });
-
-  if (!response.ok) {
-    const errorText = await response.text();
-    throw new Error(`Worker upload failed for ${objectKey}: ${response.status} ${errorText}`);
-  }
 };
 
 // ── Public helpers ────────────────────────────────────────────────────────────
@@ -154,28 +108,31 @@ export const fetchIndexFromR2 = async () => {
 // ── Upload: images ────────────────────────────────────────────────────────────
 
 /**
- * Upload a single image file directly to R2 (S3-signed, no Worker).
+ * Upload a single image file (presigned via the Worker).
  */
-export const uploadFileToR2 = async (file, folder, onProgress) => {
+export const uploadFileToR2 = async (file, folder, onProgress, authToken) => {
   const objectKey = `${folder}/${file.name}`;
   if (onProgress) onProgress(file.name, 'uploading');
-  await uploadImageToS3(objectKey, file, file.type || 'image/jpeg');
+  await uploadImage(objectKey, file, file.type || 'image/jpeg', authToken);
   if (onProgress) onProgress(file.name, 'done');
   return `${PUBLIC_URL}/${objectKey}`;
 };
 
 /**
- * Upload an array of image files in parallel directly to R2.
+ * Upload image files, UPLOAD_CONCURRENCY at a time.
  * Returns a Map of filename → public URL.
  */
-export const uploadFilesToR2 = async (files, folder, onProgress) => {
+export const uploadFilesToR2 = async (files, folder, onProgress, authToken) => {
   const urlMap = new Map();
-  await Promise.all(
-    files.map(async (file) => {
-      const publicUrl = await uploadFileToR2(file, folder, onProgress);
+  let next = 0;
+  const worker = async () => {
+    while (next < files.length) {
+      const file = files[next++];
+      const publicUrl = await uploadFileToR2(file, folder, onProgress, authToken);
       urlMap.set(file.name, publicUrl);
-    })
-  );
+    }
+  };
+  await Promise.all(Array.from({ length: Math.min(UPLOAD_CONCURRENCY, files.length) }, worker));
   return urlMap;
 };
 
@@ -183,7 +140,7 @@ export const uploadFilesToR2 = async (files, folder, onProgress) => {
 
 /**
  * Upload per-project pano_data.geojson via Worker.
- * Pass authToken (Supabase JWT) once auth is wired up in pano-sync-big.
+ * authToken = Supabase JWT (required).
  */
 export const uploadProjectGeoJsonToR2 = async (folder, projectGeoJson, authToken) => {
   const objectKey = `${folder}/pano_data.geojson`;
@@ -194,7 +151,7 @@ export const uploadProjectGeoJsonToR2 = async (folder, projectGeoJson, authToken
 
 /**
  * Upload master pano_index.geojson via Worker.
- * Pass authToken (Supabase JWT) once auth is wired up in pano-sync-big.
+ * authToken = Supabase JWT (required).
  */
 export const uploadIndexToR2 = async (featureCollection, authToken) => {
   const objectKey = 'pano_index.geojson';
